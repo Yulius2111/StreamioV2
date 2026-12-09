@@ -1,0 +1,196 @@
+name: Build Stremio V2
+
+# Cukup upload / ganti file .zip di root repo -> otomatis diekstrak, dibuild, dan APK-nya dirilis.
+on:
+  push:
+    paths:
+      - "*.zip"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: stremio-native/stremio-android
+  UPSTREAM_REF: 4bdef3b6be1186d9aa22acd8b3ec391c22f0e083
+  STREAM_SERVER_REF: 368666eb09f9c4849a7df7f2a6a8b26171f24cfb
+
+jobs:
+  stream-server:
+    name: Stream server (arm64-v8a)
+    runs-on: ubuntu-latest
+    env:
+      VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: perpetus/stream-server
+          ref: ${{ env.STREAM_SERVER_REF }}
+          path: stream-server
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - run: cargo install cargo-ndk
+
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL);
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN);
+
+      - uses: actions/cache@v4
+        with:
+          path: vcpkg_installed-arm64-v8a
+          key: android-vcpkg-arm64-android-${{ hashFiles('stream-server/vcpkg.json') }}
+          restore-keys: |
+            android-vcpkg-arm64-android-
+
+      - name: Android triplet
+        run: |
+          mkdir -p stream-server/triplets
+          cat > stream-server/triplets/arm64-android.cmake << 'EOT'
+          set(VCPKG_TARGET_ARCHITECTURE arm64)
+          set(VCPKG_CRT_LINKAGE dynamic)
+          set(VCPKG_LIBRARY_LINKAGE static)
+          set(VCPKG_CMAKE_SYSTEM_NAME Android)
+          set(VCPKG_CMAKE_SYSTEM_VERSION 24)
+          set(VCPKG_MAKE_BUILD_TRIPLET "--host=aarch64-linux-android")
+          set(VCPKG_CMAKE_CONFIGURE_OPTIONS -DANDROID_ABI=arm64-v8a)
+          EOT
+
+      - uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: '84bab45d415d22042bd0b9081aea57f362da3f35'
+          vcpkgDirectory: '${{ github.workspace }}/vcpkg'
+          vcpkgJsonGlob: 'stream-server/vcpkg.json'
+          runVcpkgInstall: false
+
+      - name: vcpkg install
+        working-directory: stream-server
+        run: |
+          ${{ github.workspace }}/vcpkg/vcpkg install \
+            --triplet arm64-android \
+            --x-install-root=${{ github.workspace }}/vcpkg_installed-arm64-v8a \
+            --overlay-triplets=triplets \
+            --overlay-ports=vcpkg-overlays
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+
+      - name: Build libstream_server.so
+        working-directory: stream-server/server
+        run: cargo ndk --target aarch64-linux-android --platform 24 build --release --features libtorrent --no-default-features
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+          VCPKG_INSTALLED_DIR: ${{ github.workspace }}/vcpkg_installed-arm64-v8a
+          VCPKGRS_TRIPLET: arm64-android
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_PATH: ${{ github.workspace }}/vcpkg_installed-arm64-v8a/arm64-android/lib/pkgconfig
+          PKG_CONFIG_SYSROOT_DIR: ${{ github.workspace }}/vcpkg_installed-arm64-v8a/arm64-android
+          OPENSSL_DIR: ${{ github.workspace }}/vcpkg_installed-arm64-v8a/arm64-android
+
+      - run: |
+          mkdir -p jniLibs/arm64-v8a
+          cp stream-server/target/aarch64-linux-android/release/libstream_server.so jniLibs/arm64-v8a/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stream-server-jniLibs
+          path: jniLibs/
+
+  apk:
+    name: Build APK Stremio V2
+    runs-on: ubuntu-latest
+    needs: stream-server
+    steps:
+      - name: Checkout repo kamu (berisi zip)
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Checkout source Stremio Android
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_REF }}
+          submodules: recursive
+          path: src
+
+      - name: Ekstrak zip dan timpa ke source
+        shell: bash
+        run: |
+          shopt -s nullglob
+          zips=(repo/*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then echo "::error::Tidak ada file .zip di root repo"; exit 1; fi
+          # urut nama; zip yang namanya belakangan menimpa yang sebelumnya
+          for z in $(printf '%s\n' "${zips[@]}" | sort); do
+            echo "Ekstrak $z"
+            rm -rf "x"; mkdir x; unzip -q -o "$z" -d x
+            root=$(dirname "$(find x -name build.gradle.kts -path '*/app/build.gradle.kts' | head -n1)")/..
+            root=$(realpath "$root")
+            cp -a "$root"/. src/
+          done
+          test -f src/stremio-v2.keystore
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: stream-server-jniLibs
+          path: src/app/src/main/jniLibs/
+
+      - run: ls -la src/app/src/main/jniLibs/arm64-v8a/
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          build-root-directory: src
+
+      - name: Versi
+        run: |
+          echo "VERSION_NAME=2.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$((200 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+
+      - name: Build release APK
+        working-directory: src
+        env:
+          ANDROID_KEYSTORE_FILE: ${{ github.workspace }}/src/stremio-v2.keystore
+          ANDROID_KEYSTORE_PASSWORD: stremiov2
+          ANDROID_KEY_ALIAS: stremiov2
+          ANDROID_KEY_PASSWORD: stremiov2
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :mpv-android-lib:assembleRelease :app:assembleRelease \
+            -PVERSION_CODE=${VERSION_CODE} -PVERSION_NAME=${VERSION_NAME}
+
+      - name: Kumpulkan APK
+        run: |
+          mkdir dist
+          for f in src/app/build/outputs/apk/release/*.apk; do
+            n=$(basename "$f"); cp "$f" "dist/StremioV2-${VERSION_NAME}-${n#*-}"
+          done
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StremioV2-${{ env.VERSION_NAME }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Rilis GitHub
+        working-directory: repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v2-${VERSION_NAME}" ../dist/* \
+            --title "Stremio V2 ${VERSION_NAME}" \
+            --notes "APK Stremio V2 ${VERSION_NAME} (VLC + KataKlik)."
