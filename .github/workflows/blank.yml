@@ -138,6 +138,10 @@ jobs:
             cp -a "$root"/. src/
           done
           test -f src/stremio-v2.keystore
+          # Stremio V2 hanya VLC: buang ExoPlayer & MPV
+          cd src/app/src
+          rm -f main/java/com/stremio/mobile/player/{ExoStreamPlayer,MpvStreamPlayer,MpvResizeMapper,MpvTrackParser}.kt
+          rm -f test/java/com/stremio/mobile/player/{MpvTrackParserTest,MpvResizeMapperTest,ExoTrackIdTest,PlayerEngineTest}.kt
 
       - uses: actions/download-artifact@v4
         with:
@@ -169,7 +173,7 @@ jobs:
           ANDROID_KEY_PASSWORD: stremiov2
         run: |
           chmod +x ./gradlew
-          ./gradlew :mpv-android-lib:assembleRelease :app:assembleRelease \
+          ./gradlew :app:assembleRelease \
             -PVERSION_CODE=${VERSION_CODE} -PVERSION_NAME=${VERSION_NAME}
 
       - name: Kumpulkan APK
